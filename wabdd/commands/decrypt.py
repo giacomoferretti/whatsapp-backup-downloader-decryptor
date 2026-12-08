@@ -21,7 +21,7 @@ import click
 from rich.console import Console
 from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn, TimeElapsedColumn
 
-from ..decryptor import DecryptEvents, Decryptor, KeyFormatError, parse_key, scan_folder
+from ..decryptor import DecryptEvents, Decryptor, KeyFormatError, WrongKeyError, parse_key, scan_folder
 
 console = Console()
 
@@ -111,6 +111,21 @@ def cmd_decrypt_dump(obj, folder, output, threads, ignore_metadata_errors):
         console=console,
     )
     decryptor = Decryptor(key, folder, output, threads, ignore_metadata_errors, RichDecryptEvents(progress))
+
+    # Try the key on the chat database before writing anything
+    try:
+        with console.status("Checking the key..."):
+            checked = decryptor.check_key(scan.encrypted)
+    except WrongKeyError as e:
+        console.print(
+            f"[red]This key doesn't open this backup[/] ({e}).\n"
+            "Nothing was decrypted. Each phone number has its own 64-digit key: check it's the key for "
+            "this backup's number and that all 64 characters were copied."
+        )
+        sys.exit(1)
+    if checked is not None:
+        console.print(f"[green]Key checked:[/] it opens {checked.name}.")
+
     with progress:
         result = decryptor.run(scan.encrypted)
 

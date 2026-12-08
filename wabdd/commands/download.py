@@ -199,6 +199,8 @@ def download_backup(
     )
     with Live(Group(overall, per_file), console=console, refresh_per_second=8):
         result = downloader.run(files)
+    if not console.is_terminal:
+        console.print()  # Live leaves its last frame without a line break when output isn't a terminal
 
     print_result(result, output_dir)
     return result

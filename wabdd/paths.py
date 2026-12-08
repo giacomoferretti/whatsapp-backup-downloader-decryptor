@@ -22,6 +22,25 @@ from typing import Union
 PathLike = Union[str, pathlib.PurePath]
 
 
+_EXTENDED_UNC = "\\\\?\\UNC\\"  # \\?\UNC\server\share -> \\server\share
+_EXTENDED = "\\\\?\\"  # \\?\C:\folder -> C:\folder
+
+
+def _resolved(path: pathlib.Path) -> pathlib.Path:
+    """``path.resolve()`` in one stable form.
+
+    On Windows, resolving a path while another thread creates one of its folders can return the
+    extended long-path form for one call and the normal form for the next, so two
+    resolutions of the same folder would not compare equal.
+    """
+    text = str(path.resolve())
+    if text.startswith(_EXTENDED_UNC):
+        text = "\\\\" + text[len(_EXTENDED_UNC) :]
+    elif text.startswith(_EXTENDED):
+        text = text[len(_EXTENDED) :]
+    return pathlib.Path(text)
+
+
 class UnsafePathError(ValueError):
     """A path from a backup (server listing or decrypted metadata) points outside the output folder."""
 
@@ -46,7 +65,7 @@ def safe_join(base: PathLike, *parts: PathLike) -> pathlib.Path:
 
     target = base_path.joinpath(*relative.parts)
     try:
-        target.resolve().relative_to(base_path.resolve())
+        _resolved(target).relative_to(_resolved(base_path))
     except ValueError:
         raise UnsafePathError(f"Path escapes the output folder: {relative}") from None
 

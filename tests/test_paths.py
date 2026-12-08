@@ -32,3 +32,29 @@ def test_normal_paths(tmp_path):
 def test_escaping_paths_are_refused(tmp_path, bad):
     with pytest.raises(UnsafePathError):
         safe_join(tmp_path, bad)
+
+
+def test_safe_join_with_folders_created_concurrently(tmp_path):
+    # Windows can resolve a path to its extended long-path form while another thread creates a folder
+    from concurrent.futures import ThreadPoolExecutor
+
+    for round_ in range(30):
+        base = tmp_path / f"round{round_}" / "backup"
+
+        def join_and_create(n):
+            target = safe_join(base, "Media", f"sub{n % 3}", f"file{n}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+
+        with ThreadPoolExecutor(8) as ex:
+            list(ex.map(join_and_create, range(24)))
+
+
+def test_extended_paths_are_normalized():
+    import pathlib
+    from unittest import mock
+
+    from wabdd import paths
+
+    for extended, normal in ((r"\\?\C:\data\x", r"C:\data\x"), (r"\\?\UNC\server\share\x", r"\\server\share\x")):
+        with mock.patch.object(pathlib.Path, "resolve", lambda self, e=extended: pathlib.Path(e)):
+            assert str(paths._resolved(pathlib.Path("x"))).replace("/", "\\") == normal

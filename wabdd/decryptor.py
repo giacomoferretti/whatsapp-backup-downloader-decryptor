@@ -42,6 +42,14 @@ class KeyFormatError(ValueError):
     pass
 
 
+class WrongKeyError(ValueError):
+    """The key does not open the backup (or the file checked with it is damaged)."""
+
+
+class DamagedFileError(ValueError):
+    """A file failed its integrity check after the key was confirmed to be right."""
+
+
 def parse_key(text: str) -> Key15:
     """Read the 64-digit key (64 hexadecimal characters; spaces and line breaks are ignored)."""
     cleaned = "".join(text.split())
@@ -56,7 +64,11 @@ def parse_key(text: str) -> Key15:
 
 def decrypt_metadata(metadata_file: pathlib.Path, key: Key15):
     with open(metadata_file) as f:
-        return mcrypt1_metadata_decrypt(key=key, encoded=f.read())
+        try:
+            return mcrypt1_metadata_decrypt(key=key, encoded=f.read())
+        except ValueError as e:
+            # The metadata is authenticated with a key derived from the 64-digit key
+            raise WrongKeyError(f"the key doesn't open the metadata of {metadata_file.name}") from e
 
 
 def decrypt_mcrypt1_file(
@@ -105,7 +117,7 @@ def decrypt_crypt15_file(
         if not isinstance(db, Database15):
             raise ValueError("Unsupported database format")
 
-        decrypted_data = db.decrypt(key, f.read())
+        decrypted_data = _decrypt_crypt15_verified(db, key, f.read(), encrypted_file.name)
 
     # Try to decompress the data
     try:
@@ -115,6 +127,60 @@ def decrypt_crypt15_file(
         pass
 
     return output_file, decrypted_data, None
+
+
+def _decrypt_crypt15_verified(db: Database15, key: Key15, encrypted: bytes, name: str) -> bytes:
+    """Like Database15.decrypt, but a failed authentication check is an error instead of a log line.
+
+    wa-crypt-tools only logs a GCM tag mismatch and returns the (garbage) output, which would turn a wrong
+    key or a damaged file into a "successfully" decrypted file.
+    """
+    if len(encrypted) < 32:
+        raise DamagedFileError(f"{name} is too short to be a backup file")
+
+    checksum, tag, data = encrypted[-16:], encrypted[-32:-16], encrypted[:-32]
+    file_hash = db.file_hash.copy()
+    file_hash.update(data)
+    file_hash.update(tag)
+    intact = file_hash.digest() == checksum
+
+    cipher = AES.new(key.get(), AES.MODE_GCM, db.get_iv())
+    try:
+        if intact:
+            return cipher.decrypt_and_verify(data, tag)
+        # Multi-file backups have no trailing MD5: the last 16 bytes are the GCM tag
+        return cipher.decrypt_and_verify(data + tag, checksum)
+    except ValueError:
+        if intact:
+            # The file is exactly as written, so only the key can be wrong
+            raise WrongKeyError(f"the key doesn't open {name}") from None
+        raise WrongKeyError(f"the key doesn't open {name}, or the file is damaged") from None
+
+
+def find_key_check_file(files: Sequence[pathlib.Path]) -> Optional[pathlib.Path]:
+    """The file to test the key on: the chat database if there is one."""
+    crypt15 = [f for f in files if f.suffix == ".crypt15"]
+    for f in crypt15:
+        if f.name.startswith("msgstore"):
+            return f
+    if crypt15:
+        return crypt15[0]
+    for f in files:
+        if f.suffix == ".mcrypt1" and f.with_suffix(".mcrypt1-metadata").is_file():
+            return f
+    return None
+
+
+def check_key(folder: pathlib.Path, files: Sequence[pathlib.Path], key: Key15) -> Optional[pathlib.Path]:
+    """Try the key on one file before decrypting everything. Raises WrongKeyError; writes nothing."""
+    target = find_key_check_file(files)
+    if target is None:
+        return None
+    if target.suffix == ".crypt15":
+        decrypt_crypt15_file(folder, target, key)
+    else:
+        decrypt_metadata(target.with_suffix(".mcrypt1-metadata"), key)
+    return target
 
 
 @dataclass
@@ -178,7 +244,14 @@ class Decryptor:
         self.ignore_metadata_errors = ignore_metadata_errors
         self.events = events or DecryptEvents()
         self.cancel_event = cancel_event or threading.Event()
+        self.key_confirmed = False
         self._lock = threading.Lock()
+
+    def check_key(self, files: Sequence[pathlib.Path]) -> Optional[pathlib.Path]:
+        """Test the key on the chat database first (raises WrongKeyError, writes nothing)."""
+        checked = check_key(self.folder, files, self.key)
+        self.key_confirmed = checked is not None
+        return checked
 
     def decrypt_file(self, file: pathlib.Path) -> pathlib.Path:
         if file.suffix == ".mcrypt1":
@@ -211,6 +284,17 @@ class Decryptor:
             try:
                 self.decrypt_file(file)
                 ok, error = True, None
+            except WrongKeyError as e:
+                # The key was already checked on another file, so this one is most likely damaged
+                ok, error = (
+                    False,
+                    (
+                        "damaged: it failed its integrity check. Run `wabdd download` again to replace it "
+                        "(intact files are skipped)."
+                        if self.key_confirmed
+                        else str(e)
+                    ),
+                )
             except Exception as e:  # One bad file must not stop the rest
                 ok, error = False, f"{type(e).__name__}: {e}"
             with self._lock:
