@@ -12,30 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import base64
-import fnmatch
+from __future__ import annotations
+
 import json
 import pathlib
 import sys
-import traceback
-from datetime import datetime
-from queue import Queue
-from threading import Event, Thread
-from time import time
-from typing import Optional, Tuple
+import threading
+from typing import Dict, Optional, Tuple
 
 import click
-import inquirer
-import requests
-from rich.console import Group
+from rich.console import Console, Group
 from rich.live import Live
-from rich.panel import Panel
 from rich.progress import (
     BarColumn,
     DownloadColumn,
     Progress,
-    ProgressColumn,
-    SpinnerColumn,
     TaskID,
     TaskProgressColumn,
     TextColumn,
@@ -43,548 +34,270 @@ from rich.progress import (
     TimeRemainingColumn,
     TransferSpeedColumn,
 )
-from rich.text import Text
-from wa_crypt_tools.lib.key.key15 import Key15
-from wa_crypt_tools.lib.utils import mcrypt1_metadata_decrypt
 
-from ..constants import ANDROID_ID_SUFFIX, BACKUP_FOLDER
-from ..utils import crop_string, get_md5_hash_from_file, sizeof_fmt
-from ..wabackup import WaBackup
-
-
-class ItemSpeedColumn(ProgressColumn):
-    """Custom column to show speed in items per second."""
-
-    def __init__(self):
-        super().__init__()
-        self.previous_completed = {}
-        self.previous_time = {}
-
-    def render(self, task):
-        # Get the current time and completed items for the task
-        current_time = time()
-        completed = task.completed
-
-        # Calculate time elapsed since the last update
-        last_completed = self.previous_completed.get(task.id, 0)
-        last_time = self.previous_time.get(task.id, current_time)
-
-        elapsed_time = current_time - last_time if last_time != current_time else 1e-10  # avoid division by zero
-
-        # Calculate speed in items per second
-        speed = (completed - last_completed) / elapsed_time if elapsed_time > 0 else 0
-
-        # Update the previous values for next calculation
-        self.previous_completed[task.id] = completed
-        self.previous_time[task.id] = current_time
-
-        return Text(f"{speed:.0f} it/s", style="progress.percentage")
-
-
-_sentinel = object()
-_stop_event = Event()
-
-
-class DownloaderWorker(Thread):
-    def __init__(
-        self,
-        queue: Queue,
-        output: pathlib.Path,
-        progress: Progress,
-        overall_progress: Tuple[Progress, TaskID],
-        client: WaBackup,
-        exclude_pattern: Optional[Tuple[str]] = None,
-        decryption_key: Optional[Key15] = None,
-    ):
-        super().__init__()
-        self.queue = queue
-        self.output = output
-        self.progress = progress
-        self.overall_progress = overall_progress[0]
-        self.overall_task = overall_progress[1]
-        self.client = client
-        self.exclude_pattern = exclude_pattern
-        self.decryption_key = decryption_key
-
-        self.is_running = True
-
-    def run(self):
-        while self.is_running:
-            self.task_id = None
-
-            if _stop_event.is_set():
-                self.is_running = False
-                return
-
-            try:
-                # Get a file from the queue
-                file = self.queue.get()
-
-                # Check if we're done
-                if file is _sentinel:
-                    self.is_running = False
-                    return
-
-                file_path = file["path"]
-                file_name = file_path.split("/")[-1]
-                file_hash = file["hash"]
-                file_size = file["size"]
-                metadata = file["metadata"]
-
-                # Strip first 5 components of the path
-                # (e.g. clients/wa/backups/00000/files)
-                stripped_filepath = pathlib.Path(*file_path.split("/")[5:])
-
-                # Decrypt metadata if available
-                real_path = str(stripped_filepath)
-                if self.decryption_key and metadata:
-                    decrypted_metadata = mcrypt1_metadata_decrypt(key=self.decryption_key, encoded=metadata)
-                    real_path = str(decrypted_metadata.get("name", real_path))
-
-                # Check if file should be excluded
-                if self.exclude_pattern:
-                    if any(fnmatch.fnmatch(real_path, pattern) for pattern in self.exclude_pattern):
-                        self.progress.console.print(f"Skipping {real_path} (excluded)")
-                        continue
-
-                # Check if file is already downloaded
-                local_file = self.output / stripped_filepath
-                if local_file.exists():
-                    if get_md5_hash_from_file(local_file) == file_hash:
-                        # self.progress.console.print(f"Skipping {file_name}")
-                        continue
-
-                # Create task
-                self.task_id = self.progress.add_task(
-                    "",
-                    start=False,
-                    filename=crop_string(file_name, 20),
-                    total=file_size,
-                )
-
-                # Download the file
-                with self.client.download(file_path) as r:
-                    if r.status_code == 401:
-                        self.progress.console.print(
-                            "Token expired, stopping download",
-                        )
-                        _stop_event.set()
-                        raise Exception("Unauthorized (401) - Stopping all workers")
-
-                    if r.status_code == 404:
-                        self.progress.console.print(
-                            f"Error: File {file_name} not found",
-                        )
-                        continue
-
-                    if r.status_code == 400:
-                        self.progress.console.print(
-                            f"Error: Bad request for file {file_name}",
-                        )
-                        continue
-
-                    r.raise_for_status()
-                    with open(local_file, "wb") as f:
-                        self.progress.start_task(self.task_id)
-                        for chunk in r.iter_content(chunk_size=8192):
-                            if _stop_event.is_set():  # Exit early if stop event is set
-                                return
-
-                            self.progress.update(self.task_id, advance=len(chunk))
-                            f.write(chunk)
-
-                # Write metadata if available
-                if metadata:
-                    with open(str(local_file) + "-metadata", "w") as f:
-                        f.write(metadata)
-
-            except Exception as e:
-                self.progress.console.print(f"Error: {e}")
-                self.progress.console.print(traceback.format_exc())
-                self.is_running = False
-            finally:
-                # Stop the download progress task
-                if hasattr(self, "task_id") and self.task_id is not None:
-                    self.progress.remove_task(self.task_id)
-
-                # Update overall progress
-                if self.is_running:
-                    self.overall_progress.update(
-                        self.overall_task,
-                        advance=1,
-                    )
-
-                # Indicate task completion
-                self.queue.task_done()
-
-
-@click.command(name="download")
-@click.option("--token-file", help="Token file", default=None)
-@click.option("--master-token", help="Master token file", default=None)
-@click.option("--output", help="Output directory")
-@click.option("--threads", help="Number of threads to use", default=8)
-@click.option(
-    "--save-files-list",
-    help="Save list of files to files.json",
-    is_flag=True,
-    default=False,
+from ..backups import BackupInfo
+from ..constants import BACKUP_FOLDER
+from ..downloader import (
+    FILES_LIST_FILE,
+    METADATA_FILE,
+    Downloader,
+    DownloadEvents,
+    DownloadResult,
+    RemoteFile,
+    database_formats,
+    list_remote_files,
+    write_manifest,
 )
-@click.option(
-    "--save-backup-metadata",
-    help="Save backup metadata to metadata.json",
-    is_flag=True,
-    default=True,
-)
-@click.option(
-    "--exclude",
-    "exclude_pattern",
-    help="Exclude files matching the given pattern",
-    multiple=True,
-)
-@click.option("--decryption-key-file", help="Key file to use for decryption", default=None)
-@click.option(
-    "--include-uploading",
-    help="Include backups that are still uploading",
-    is_flag=True,
-    default=False,
-)
-def download(
-    token_file: str,
-    master_token: str,
-    output: str,
+from ..utils import crop_string, sizeof_fmt
+from ..wabackup import ApiError, AuthError, WaBackup
+from .common import auth_options, backup_warnings, choose_backups, fail, fetch_backups, selection_options
+
+console = Console()
+
+
+class RichDownloadEvents(DownloadEvents):
+    """Show overall progress plus a bar for each file in flight."""
+
+    def __init__(self, overall: Progress, files: Progress):
+        self.overall = overall
+        self.files = files
+        self.overall_task: Optional[TaskID] = None
+        self.file_tasks: Dict[str, Tuple[TaskID, int]] = {}
+        self.lock = threading.Lock()
+
+    def on_start(self, total_files: int, total_bytes: int) -> None:
+        self.overall_task = self.overall.add_task("Files", total=total_files)
+
+    def on_file_start(self, file: RemoteFile) -> None:
+        name = crop_string(file.relative_path.split("/")[-1], 28)
+        with self.lock:
+            self.file_tasks[file.remote_path] = (self.files.add_task(name, total=file.size), 0)
+
+    def on_file_progress(self, file: RemoteFile, nbytes: int) -> None:
+        with self.lock:
+            task = self.file_tasks.get(file.remote_path)
+        if task:
+            self.files.update(task[0], advance=nbytes)
+
+    def on_file_retry(self, file: RemoteFile, attempt: int, error: str) -> None:
+        with self.lock:
+            task = self.file_tasks.get(file.remote_path)
+        if task:
+            self.files.reset(task[0])
+        self.files.console.print(f"[yellow]Retrying {file.relative_path} (attempt {attempt + 1}): {error}")
+
+    def on_file_done(self, file: RemoteFile, status: str, error: Optional[str] = None) -> None:
+        with self.lock:
+            task = self.file_tasks.pop(file.remote_path, None)
+        if task:
+            self.files.remove_task(task[0])
+        if error:
+            self.files.console.print(f"[red]Failed: {file.relative_path}: {error}")
+        if self.overall_task is not None:
+            self.overall.update(self.overall_task, advance=1)
+
+
+def print_backup_header(backup: BackupInfo) -> None:
+    console.print(f"[bold]Backup {backup.phone_number}[/]  (last updated {backup.update_time:%Y-%m-%d %H:%M} UTC)")
+    console.print(f"  Size: {sizeof_fmt(backup.total_size)}", end="")
+    if backup.chat_db_size is not None:
+        console.print(f", chats {sizeof_fmt(backup.chat_db_size)}", end="")
+    console.print(f"   Encryption: {backup.encryption_label}")
+    for note in backup_warnings(backup):
+        console.print(f"  [yellow]Note:[/] {note}")
+
+
+def print_result(result: DownloadResult, output_dir: pathlib.Path) -> None:
+    parts = [f"{result.downloaded} downloaded ({sizeof_fmt(result.bytes_downloaded)})"]
+    if result.already_downloaded:
+        parts.append(f"{result.already_downloaded} already present")
+    if result.excluded:
+        parts.append(f"{result.excluded} excluded")
+    if result.failed:
+        parts.append(f"{len(result.failed)} failed")
+    if result.not_started:
+        parts.append(f"{result.not_started} not started")
+    colour = "green" if result.ok else "red"
+    console.print(f"[{colour}]{', '.join(parts)} of {result.total} files[/] -> {output_dir}")
+
+    if result.fatal_error:
+        console.print(f"[red]Stopped: {result.fatal_error}")
+    elif result.cancelled:
+        console.print("[yellow]Cancelled. Run the same command again to resume; finished files are kept.")
+    if result.failed:
+        for path, error in result.failed[:20]:
+            console.print(f"  [red]{path}[/]: {error}")
+        if len(result.failed) > 20:
+            console.print(f"  ... and {len(result.failed) - 20} more")
+        console.print("Run the same command again to retry the failed files.")
+
+
+def download_backup(
+    client: WaBackup,
+    backup: BackupInfo,
+    output_dir: pathlib.Path,
     threads: int,
+    exclude: Tuple[str, ...],
+    decryption_key,
     save_files_list: bool,
     save_backup_metadata: bool,
-    exclude_pattern: Tuple[str],
-    decryption_key_file: str,
-    include_uploading: bool,
-):
-    # Check for token file or master token
-    if not token_file and not master_token:
-        print("Please provide a token file or a master token", file=sys.stderr)
-        sys.exit(1)
+    retries: int,
+) -> DownloadResult:
+    print_backup_header(backup)
 
-    # Check for token
-    if token_file:
-        if not pathlib.Path(token_file).exists():
-            print(f"Token file {token_file} not found", file=sys.stderr)
-            print("Run `wabdd token` to generate a token", file=sys.stderr)
-            sys.exit(1)
-
-        # Load token
-        with open(token_file) as f:
-            token = f.read().strip()
-    else:
-        token = None
-
-    android_id = None
-
-    # Check for master token
-    if master_token:
-        master_token_filepath = pathlib.Path(master_token)
-        if not master_token_filepath.exists():
-            print(f"Master token file {master_token} not found", file=sys.stderr)
-            print("Run `wabdd token` to generate a master token", file=sys.stderr)
-            sys.exit(1)
-
-        # Load master token
-        with open(master_token_filepath) as f:
-            master_token = f.read().strip()
-
-        # Try to load corresponding Android ID file
-        android_id_filepath = master_token_filepath.parent / (
-            master_token_filepath.stem.replace("_mastertoken", "") + ANDROID_ID_SUFFIX
-        )
-        if android_id_filepath.exists():
-            with open(android_id_filepath) as f:
-                android_id = f.read().strip()
-
-    # Load decryption key
-    decryption_key = None
-    if decryption_key_file:
-        with open(decryption_key_file, "r") as f:
-            key_bytes = bytes.fromhex(f.read())
-            if len(key_bytes) != 32:
-                raise ValueError("Key must be 32 bytes long")
-
-            decryption_key = Key15(key_bytes)
-
-    # Initialize client
-    wa = WaBackup(token, master_token, android_id)
-
-    # Get backups
-    try:
-        _backups = list(wa.get_backups())
-    except requests.exceptions.HTTPError as e:
-        print(f"Error: {e}")
-        print("Run `wabdd token` to generate a new token", file=sys.stderr)
-        sys.exit(1)
-
-    # Filter out backups that are still uploading
-    backups = []
-    for backup in _backups:
-        if "activeTransactionId" in backup and not include_uploading:
-            print(f"Backup {backup['name']} is still uploading, skipping")
-            print(json.dumps(backup, indent=2))
-            continue
-
-        backups.append(backup)
-
-    if len(backups) == 0:
-        print("No backups found")
-        return
-
-    if len(backups) > 1:
-        for i, backup in enumerate(backups):
-            print(f"Backup {i + 1}: {backup['name']} ({backup['updateTime']})")
-
-        print("Multiple backups found, please specify which one to download")
-
-        questions = [
-            inquirer.List(
-                "backup",
-                message="Which backup do you want to download?",
-                choices=[
-                    (
-                        f"Backup {i + 1}: {backup['name'].split('/')[-1]} ({backup['updateTime']})",
-                        backup,
-                    )
-                    for i, backup in enumerate(backups)
-                ],
-            ),
-        ]
-        answers = inquirer.prompt(questions)
-
-        # Exit if no backup is selected
-        if not answers:
-            print("No backup selected")
-            return
-
-        backup = answers["backup"]
-    else:
-        backup = backups[0]
-
-    # Get backup metadata
-    backup_metadata = json.loads(
-        backup.get(
-            "metadata",
-            json.dumps(
-                {
-                    "encryptedBackupEnabled": False,
-                    "backupSize": 0,
-                    "chatdbSize": 0,
-                }
-            ),
-        )
-    )
-
-    # Build exclude pattern
-    is_encrypted_backup = backup_metadata.get("encryptedBackupEnabled", False)
-    if len(exclude_pattern) > 0 and is_encrypted_backup and decryption_key is None:
-        print(
-            "WARNING: --exclude patterns will not work with encrypted backups without a decryption key."
-            "Please provide the decryption key file with --decryption-key-file",
-            file=sys.stderr,
+    if exclude and backup.encryption != "none" and decryption_key is None:
+        console.print(
+            "[yellow]Warning:[/] --exclude can't see real file names in an end-to-end encrypted backup "
+            "unless you also give --decryption-key-file."
         )
 
-    # Print backup information
-    print(f"Backup: {backup['name'].split('/')[-1]} ({backup['updateTime']})")
-    print(" - Total size:", sizeof_fmt(backup_metadata["backupSize"]))
-    print(" - Chat size:", sizeof_fmt(backup_metadata["chatdbSize"]))
-
-    # Set output directory
-    if not output:
-        timestamp = datetime.strptime(backup["updateTime"], "%Y-%m-%dT%H:%M:%S.%fZ")
-        output_dir = (
-            pathlib.Path.cwd() / BACKUP_FOLDER / f"{backup['name'].split('/')[-1]}_{timestamp.strftime('%Y%m%d')}"
-        )
-    else:
-        output_dir = pathlib.Path(output)
-
-    # Check if the output dir is a file
-    if output_dir.exists() and not output_dir.is_dir():
-        print(f"Error: {output_dir} is not a directory", file=sys.stderr)
-        sys.exit(1)
-
-    # Create output directory
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    # Write metadata
     if save_backup_metadata:
-        with open(output_dir / "metadata.json", "w") as f:
-            json.dump(backup_metadata, f, separators=(",", ":"))
+        with open(output_dir / METADATA_FILE, "w") as f:
+            json.dump(backup.metadata, f, separators=(",", ":"))
 
-    print("Downloading to", output_dir)
+    with console.status("Retrieving the list of files..."):
+        raw_files: list = []
+        files = list_remote_files(client, backup, raw_files if save_files_list else None)
 
-    # Download files
-    file_retrieval_progress = Progress(
-        SpinnerColumn(),
-        TextColumn("[bold blue]{task.description}", justify="right"),
-        BarColumn(bar_width=None),
-        DownloadColumn(binary_units=True),
-        TimeElapsedColumn(),
+    write_manifest(output_dir, backup, files)
+    if save_files_list:
+        with open(output_dir / FILES_LIST_FILE, "w") as f:
+            json.dump(raw_files, f, separators=(",", ":"))
+
+    formats = database_formats(files)
+    console.print(
+        f"  {len(files)} files, {sizeof_fmt(sum(f.size for f in files))}"
+        + (f"; chat database: {', '.join(formats)}" if formats else "")
     )
+    console.print(f"Downloading to {output_dir}")
 
-    download_overall_progress = Progress(
-        SpinnerColumn(),
-        TextColumn("[bold blue]{task.description}", justify="right"),
+    overall = Progress(
+        TextColumn("[bold blue]{task.description}"),
         BarColumn(bar_width=None),
-        TextColumn("[yellow]{task.completed}/{task.total}"),
-        ItemSpeedColumn(),
+        TextColumn("{task.completed}/{task.total}"),
         TaskProgressColumn(),
         TimeElapsedColumn(),
+        console=console,
     )
-
-    download_progress = Progress(
-        TextColumn("[bold yellow]Downloading {task.fields[filename]}"),
+    per_file = Progress(
+        TextColumn("  {task.description}"),
         BarColumn(bar_width=None),
         DownloadColumn(binary_units=True),
         TransferSpeedColumn(),
         TimeRemainingColumn(),
+        console=console,
     )
-
-    overall_progress = Progress(TimeElapsedColumn(), BarColumn(bar_width=None), TextColumn("{task.description}"))
-
-    group = Group(
-        Panel(
-            Group(
-                file_retrieval_progress,
-                download_overall_progress,
-                download_progress,
-            )
-        ),
-        overall_progress,
+    downloader = Downloader(
+        client,
+        output_dir,
+        threads=threads,
+        exclude=exclude,
+        decryption_key=decryption_key,
+        retries=retries,
+        events=RichDownloadEvents(overall, per_file),
     )
+    with Live(Group(overall, per_file), console=console, refresh_per_second=8):
+        result = downloader.run(files)
 
-    steps = [
-        "Retrieving list of files...",
-        "Preparing folders...",
-        "Downloading files...",
-    ]
-    current_step = 0
+    print_result(result, output_dir)
+    return result
 
-    overall_task_id = overall_progress.add_task("", total=len(steps))
 
-    with Live(group):
-        # Retrieve the list of files
-        overall_progress.update(
-            overall_task_id,
-            description=f"{steps[current_step]} ({current_step + 1}/{len(steps)})",
-        )
-        task_id = file_retrieval_progress.add_task(
-            "Retrieving list of files...", total=int(backup.get("sizeBytes", "0"))
-        )
-        files = []
-        debug_files = []
-        for file in wa.backup_files(backup):
-            if save_files_list:
-                debug_files.append(file)
+def load_key(path: Optional[str]):
+    if not path:
+        return None
+    from wa_crypt_tools.lib.key.key15 import Key15
 
-            files.append(
-                {
-                    "path": file.get("name"),
-                    "hash": base64.b64decode(file.get("md5Hash")),
-                    "size": int(file.get("sizeBytes")),
-                    "metadata": file.get("metadata"),
-                }
-            )
-            file_retrieval_progress.update(
-                task_id,
-                advance=int(file.get("sizeBytes")),
-            )
+    with open(path) as f:
+        text = "".join(f.read().split())
+    try:
+        key_bytes = bytes.fromhex(text)
+    except ValueError:
+        fail("The key file must contain the 64-digit key as hexadecimal characters")
+    if len(key_bytes) != 32:
+        fail("The key must be 64 hexadecimal digits (32 bytes) long")
+    return Key15(keyarray=key_bytes)
 
-        file_retrieval_progress.stop_task(task_id)
-        file_retrieval_progress.update(task_id, description=f"[bold green]All {len(files)} files retrieved!")
 
-        # Debug
-        if save_files_list:
-            with open(output_dir / "files.json", "w") as f:
-                json.dump(debug_files, f, separators=(",", ":"))
+@click.command(name="download")
+@auth_options
+@selection_options
+@click.option(
+    "--output",
+    help="Folder for the backup (only with a single backup). Default: backups/<phone>_<date>.",
+)
+@click.option(
+    "--output-dir",
+    default=BACKUP_FOLDER,
+    show_default=True,
+    help="Parent folder; each backup goes into <phone>_<date> inside it.",
+)
+@click.option("--threads", help="Files to download at the same time.", default=8, show_default=True)
+@click.option("--retries", help="Retries per file after a network error.", default=3, show_default=True)
+@click.option("--save-files-list", is_flag=True, default=False, help="Also save the raw file list to files.json.")
+@click.option(
+    "--save-backup-metadata/--no-save-backup-metadata",
+    default=True,
+    show_default=True,
+    help="Save the backup's metadata to metadata.json.",
+)
+@click.option(
+    "--exclude",
+    "exclude_pattern",
+    multiple=True,
+    help='Skip files matching a pattern, e.g. "Media/WhatsApp Video/*". Repeatable.',
+)
+@click.option("--decryption-key-file", help="64-digit key file, to see real file names when excluding.")
+def download(
+    client: WaBackup,
+    wanted: Tuple[str, ...],
+    select_all: bool,
+    include_uploading: bool,
+    output: Optional[str],
+    output_dir: str,
+    threads: int,
+    retries: int,
+    save_files_list: bool,
+    save_backup_metadata: bool,
+    exclude_pattern: Tuple[str, ...],
+    decryption_key_file: Optional[str],
+):
+    """Download WhatsApp backups from Google Drive (read-only: nothing is changed on Google)."""
+    decryption_key = load_key(decryption_key_file)
+    backups = fetch_backups(client)
+    chosen = choose_backups(backups, wanted, select_all, include_uploading)
 
-        current_step += 1
-        overall_progress.update(overall_task_id, advance=1)
+    if output and len(chosen) > 1:
+        fail("--output works with a single backup; use --output-dir for several")
 
-        # Prepare directories
-        overall_progress.update(
-            overall_task_id,
-            description=f"{steps[current_step]} ({current_step + 1}/{len(steps)})",
-        )
-        already_created = set()
-        for file in files:
-            target: pathlib.Path = output_dir / pathlib.Path(*file["path"].split("/")[5:]).parent
-
-            # Skip if already created
-            if target in already_created:
-                continue
-
-            # Check if target is a directory
-            if target.exists() and not target.is_dir():
-                print(f"Error: {target} is not a directory", file=sys.stderr)
-                sys.exit(1)
-
-            target.mkdir(parents=True, exist_ok=True)
-            already_created.add(target)
-
-        current_step += 1
-        overall_progress.update(overall_task_id, advance=1)
-
-        # Download files
-        overall_progress.update(
-            overall_task_id,
-            description=f"{steps[current_step]} ({current_step + 1}/{len(steps)})",
-        )
-
-        overall_download_task_id = download_overall_progress.add_task("Downloading files...", total=len(files))
-
-        queue = Queue()
-        for file in files:
-            queue.put(file)
-
-        workers = []
-        for _ in range(threads):
-            # Add a sentinel to the queue to indicate the end of the queue
-            queue.put(_sentinel)
-
-            worker = DownloaderWorker(
-                queue,
-                output_dir,
-                download_progress,
-                (download_overall_progress, overall_download_task_id),
-                wa,
+    all_ok = True
+    for i, backup in enumerate(chosen):
+        if i:
+            console.print()
+        target = pathlib.Path(output) if output else pathlib.Path(output_dir) / backup.folder_name
+        if target.exists() and not target.is_dir():
+            fail(f"{target} is not a folder")
+        try:
+            result = download_backup(
+                client,
+                backup,
+                target,
+                threads,
                 exclude_pattern,
                 decryption_key,
+                save_files_list,
+                save_backup_metadata,
+                retries,
             )
-            worker.start()
-            workers.append(worker)
+        except (AuthError, ApiError) as e:
+            fail(str(e))
+        all_ok = all_ok and result.ok
+        if result.cancelled or result.fatal_error:
+            break
 
-        # TODO: won't work if uncommented
-        # Wait for all files to download
-        # queue.join()
-
-        # Wait for all workers to finish
-        try:
-            for worker in workers:
-                worker.join()
-        except KeyboardInterrupt:
-            print("Keyboard Interrupt received! Stopping workers...")
-            _stop_event.set()
-
-            # TODO: not sure if this is necessary
-            # Wait for remaining workers to finish
-            for worker in workers:
-                worker.join()
-
-        download_overall_progress.stop_task(overall_download_task_id)
-        download_overall_progress.update(
-            overall_download_task_id,
-            description=f"[bold green]All {len(files)} files downloaded!",
-        )
-
-        # Complete progress
-        overall_progress.update(
-            overall_task_id,
-            advance=1,
-            description=f"FINISHED! ({current_step + 1}/{len(steps)})",
-        )
-
-    print(f"You can now run `wabdd decrypt --key-file YOUR_KEY_FILE dump {output_dir}`")
+    if all_ok:
+        if any(b.encryption != "none" for b in chosen):
+            console.print("Next: wabdd decrypt --key-file YOUR_KEY_FILE dump <folder>")
+        console.print("Check the files any time with: wabdd verify <folder>")
+    sys.exit(0 if all_ok else 1)

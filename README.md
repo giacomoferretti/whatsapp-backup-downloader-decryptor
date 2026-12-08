@@ -1,52 +1,89 @@
 # WhatsApp Backup Google Drive Downloader Decryptor
 
-[![PyPI - Version](https://img.shields.io/pypi/v/wabdd?color=green)](https://pypi.org/project/wabdd)
+Download your WhatsApp backups from Google Drive to your computer, and decrypt end-to-end encrypted ones.
 
-## Prerequisites
+> This is a fork of [giacomoferretti/whatsapp-backup-downloader-decryptor](https://github.com/giacomoferretti/whatsapp-backup-downloader-decryptor)
+> with reliability and security fixes and new commands. See [what's different](#whats-different-in-this-fork).
 
-- End-to-end encrypted backups on Google Drive
-- 64-digit encryption key (**PASSWORD IS NOT SUPPORTED**)
+## What it can and can't do
+
+- **Read-only.** It only downloads. It can't change or delete anything in your Google account, and the access
+  token it requests only reaches WhatsApp's backup area (not your Drive files, Photos or Gmail).
+- **Any WhatsApp backup can be downloaded.** Photos, voice notes and documents are ordinary files you can open.
+- **Chats can be decrypted only for end-to-end encrypted backups that use the 64-digit key** (`.crypt15`).
+  - Standard backups (`.crypt14`) are encrypted with a key WhatsApp keeps: restore them on a phone to read the chats.
+  - Backups protected by a password instead of the 64-digit key aren't supported.
 
 ## Usage
 
-### Using PyPi
-
-1. Install the `wabdd` package
+1. Install (Python 3.9 or newer)
 
     ```shell
-    pip install wabdd
+    pip install git+https://github.com/naveenkarasu/whatsapp-backup-downloader-decryptor
     ```
 
-    or by using `pipx`
-
-    ```shell
-    pipx install wabdd
-    ```
-
-2. Get token (change with your Google account email used in WhatsApp backup settings)
+2. Sign in with the Google account your WhatsApp backs up to ([how to get the `oauth_token`](#getting-the-oauth_token))
 
     ```shell
     wabdd token YOUR_GOOGLE@EMAIL.ADDRESS
     ```
 
-    - If you need additional information, check [the guide](#getting-the-oauth_token)
+    The tokens are kept in your system's credential store (Windows Credential Manager, macOS Keychain, Linux Secret
+    Service). Without one they go to `tokens/`; keep that folder private.
 
-3. Download backup
+3. See the backups in your account
 
     ```shell
-    wabdd download --token-file /tokens/YOUR_GOOGLE_EMAIL_ADDRESS_token.txt
+    wabdd list --account YOUR_GOOGLE@EMAIL.ADDRESS
     ```
 
-    or with filters (e.g. excluding videos)
+4. Download
 
     ```shell
-    wabdd download --exclude "Media/WhatsApp Video/*" --token-file /tokens/YOUR_GOOGLE_EMAIL_ADDRESS_token.txt
+    wabdd download --account YOUR_GOOGLE@EMAIL.ADDRESS --backup PHONE_NUMBER   # one backup, e.g. 919876543210
+    wabdd download --account YOUR_GOOGLE@EMAIL.ADDRESS --all                   # every backup
+    ```
 
-4. Decrypt backup (only if end-to-end encryption is enabled)
+    - Interrupted? Run the same command again: finished files are checked and skipped.
+    - Backups whose last upload never finished (common when Google storage is full) need `--include-uploading`.
+    - Skip files with `--exclude "Media/WhatsApp Video/*"`.
+
+5. Check the download (works offline, even after moving the folder)
+
+    ```shell
+    wabdd verify backups/PHONE_NUMBER_DATE
+    ```
+
+6. Decrypt (only end-to-end encrypted backups with the 64-digit key)
 
     ```shell
     wabdd decrypt --key-file keys/PHONE_NUMBER_decryption.key dump backups/PHONE_NUMBER_DATE
     ```
+
+7. Sign out when you're done
+
+    ```shell
+    wabdd logout YOUR_GOOGLE@EMAIL.ADDRESS
+    ```
+
+    Then sign out the "Android" device it created at <https://myaccount.google.com/device-activity>.
+
+Token files from older versions still work: `--master-token tokens/..._mastertoken.txt` or `--token-file ...`.
+
+## What's different in this fork
+
+- **New commands:** `list` (backups with size, message count, encryption type, upload state), `verify` (checks every
+  file's MD5 checksum, offline thanks to the `manifest.json` written by `download`) and `logout`.
+- **Choose backups without prompts:** `download --backup PHONE` (repeatable) or `--all`.
+- **Downloads you can trust:** each file is checked against Google's MD5 checksum as it arrives, written to a `.part`
+  file first, retried with backoff on network errors, and failures are listed with a non-zero exit code instead of
+  being reported as success. Requests have timeouts, so a stalled connection can't hang forever.
+- **Safer sign-in:** tokens are stored in the system credential store (or user-only files), the pasted cookie is
+  hidden, and the sign-in is checked straight away with clear errors.
+- **Path safety:** file names from the server or from decrypted metadata can't write outside the output folder.
+- **Clear guidance for `.crypt14` and password-protected backups** instead of a wall of "not supported" warnings.
+- **Fixes:** `wabdd` failed to start on Python 3.9 (upstream `main`), `--no-save-backup-metadata` now works, the reported version is
+  correct, and Windows consoles no longer fail on non-ASCII output.
 
 ### Getting the 64-digit encryption key
 
@@ -97,11 +134,20 @@
 
 ### Does this tool support normal backups (`.crypt14`)?
 
-No, this tool only supports end-to-end encrypted backups `.crypt15`. Follow #18 for more.
+It downloads them, and their media is usable as is. The chat database can't be decrypted here, because its key is
+held by WhatsApp. To read the chats, put the folder's `Databases`, `Backups` and `Media` into
+`Android/media/com.whatsapp/WhatsApp/` on a phone and restore it with WhatsApp registered to the same number.
+See upstream issue #18.
 
 ### I made the backup using a password instead of the 64-digit encryption key. Can I use this tool?
 
-No, this tool only supports end-to-end encrypted backups that use the 64-digit encryption key. Follow #14 for more.
+You can download it, but not decrypt it. Only the 64-digit key is supported. See upstream issue #14.
+
+### Can it see anything else in my Google account?
+
+No. The access token is issued for WhatsApp's backup area only (`drive.appdata` as the WhatsApp app), and the tool only
+sends read requests to `backup.googleapis.com`. The master token saved by `wabdd token` is more powerful, which is why
+it is kept in the credential store and why you should run `wabdd logout` and sign out the device when finished.
 
 ## 💖 Support My Work
 
