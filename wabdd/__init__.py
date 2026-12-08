@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-__major__ = 0
-__minor__ = 1
-__patch__ = 5
-__metadata__ = ""
-__version__ = f"{__major__}.{__minor__}.{__patch__}{__metadata__}"
+try:
+    from importlib.metadata import PackageNotFoundError, version
+
+    __version__ = version("wabdd")
+except PackageNotFoundError:  # Running from a source checkout that isn't installed
+    __version__ = "0.0.0+unknown"
